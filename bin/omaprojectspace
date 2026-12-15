@@ -1044,10 +1044,31 @@ session_pid() {
   return 0
 }
 
+# The PATH a process hands to what it launches. Hyprland's own environ is the
+# one it started with; its config (hl.env) sets the PATH of what it launches
+# from then on. Ask the running Hyprland to report it; failing that, read it
+# from the newest process Hyprland started, which may predate a config reload.
+launch_path() {
+  local proc=$1 pid=$2 from=$2 child probe
+  if [[ $proc == Hyprland ]]; then
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] &&
+      hyprctl instances -j 2>/dev/null | jq -e --arg s "$HYPRLAND_INSTANCE_SIGNATURE" 'any(.[]; .instance == $s)' >/dev/null 2>&1; then
+      probe=$(mktemp)
+      hyprctl dispatch "hl.dsp.exec_cmd(\"sh -c 'printf %s \\\"\$PATH\\\" >$probe.tmp && mv $probe.tmp $probe'\")" >/dev/null 2>&1
+      for _ in {1..20}; do [[ -s $probe ]] && break; sleep 0.05; done
+      if [[ -s $probe ]]; then cat "$probe"; rm -f "$probe"; return; fi
+      rm -f "$probe"
+    fi
+    child=$(pgrep -n -P "$pid" || true)
+    [[ -n $child && -r /proc/$child/environ ]] && from=$child
+  fi
+  { tr '\0' '\n' <"/proc/$from/environ"; } 2>/dev/null | sed -n 's/^PATH=//p'
+}
+
 # Why a launcher resolved past its shim: the folder that comes first on PATH.
 shadowed_by() {
   [[ -n $1 ]] || { echo " (run: omaprojectspace install)"; return; }
-  echo " (put ~/.local/bin before $(contract_home "$(dirname "$1")") on the session PATH, then relaunch Hyprland)"
+  echo " ($(contract_home "$(dirname "$1")") comes first on PATH; hypr/omaprojectspace.lua fixes that: run hyprctl reload, then omarchy-restart-shell)"
 }
 
 cmd_doctor() {
@@ -1070,7 +1091,7 @@ cmd_doctor() {
   for proc in Hyprland quickshell; do
     pid=$(session_pid "$proc")
     if [[ -z $pid ]]; then warn "$proc is not running"; continue; fi
-    path=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^PATH=//p')
+    path=$(launch_path "$proc" "$pid")
     for launcher in $SHIMMED; do
       resolved=$(PATH=$path command -v "$launcher" || true)
       if [[ $(readlink -f "$resolved") == "$(readlink -f "$REPO/shim/$launcher")" ]]; then ok "$proc runs $launcher through the shim"

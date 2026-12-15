@@ -61,7 +61,12 @@ app; older releases used `uwsm-app`):
 
 `omaprojectspace install` links a shim for each, as
 `~/.local/bin/omarchy-launch-app` and `~/.local/bin/uwsm-app`, which come ahead
-of `/usr/bin` on the session PATH. For each launch, the shim:
+of `/usr/bin` on the session PATH. Omarchy's Hyprland config puts
+`/usr/share/omarchy/bin` first on the PATH it hands to apps, which would hide
+the shims, so `hypr/omaprojectspace.lua` moves `~/.local/bin` back in front and
+drops that folder (its commands are all in `/usr/bin` too; a dev-linked
+checkout's bin stays). After `hyprctl reload`, run `omarchy-restart-shell` so
+the shell picks it up. For each launch, the shim:
 
 1. reads the active workspace from Hyprland;
 2. stops there if the workspace has no attachment, and runs the real

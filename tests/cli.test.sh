@@ -458,6 +458,8 @@ check "and keeps its argv" "argv=-- foo" "$out"
 
 # ---------------------------------------------------------------- doctor
 # Its Launchers section reads which launcher Omarchy's terminal launcher calls.
+# A made-up instance, so no doctor run here probes the Hyprland you are in.
+export HYPRLAND_INSTANCE_SIGNATURE=doctor-test
 
 printf '#!/bin/bash\nexec setsid omarchy-launch-app -p OOMPolicy=continue -- foot\n' >"$SANDBOX/bin/omarchy-launch-terminal"
 chmod +x "$SANDBOX/bin/omarchy-launch-terminal"
@@ -472,6 +474,37 @@ out=$(run doctor)
 check "doctor still knows uwsm-app" "Omarchy's terminal launches through uwsm-app" "$out"
 refute "doctor matches whole names only" "through uwsm-app, omarchy-launch-app" "$out"
 rm "$SANDBOX/bin/omarchy-launch-terminal"
+
+# Hyprland's config (hl.env) sets the PATH its children get, not its own: the
+# doctor reads Hyprland's from the newest process it started. A stand-in
+# "Hyprland" starts with the shims shadowed and hands its child a PATH where
+# they win; then the reverse.
+mkdir -p "$SANDBOX/shadow" "$SANDBOX/shims"
+for l in uwsm-app omarchy-launch-app; do
+  printf '#!/bin/sh\n' >"$SANDBOX/shadow/$l"; chmod +x "$SANDBOX/shadow/$l"
+  ln -s "$REPO/shim/$l" "$SANDBOX/shims/$l"
+done
+fake_hyprland() { # own PATH, child's PATH
+  env -i PATH="$1" HYPRLAND_INSTANCE_SIGNATURE=doctor-test bash -c \
+    "env -i PATH='$2' /usr/bin/sleep 30 & wait" &
+  hypr_pid=$!
+  for _ in $(seq 50); do pgrep -P "$hypr_pid" >/dev/null && break; sleep 0.05; done
+  printf '#!/bin/bash\n[[ "$*" == "-x Hyprland" ]] && { echo %s; exit 0; }\n[[ "$*" == "-x quickshell" ]] && exit 1\nexec /usr/bin/pgrep "$@"\n' \
+    "$hypr_pid" >"$SANDBOX/bin/pgrep"
+  chmod +x "$SANDBOX/bin/pgrep"
+}
+stop_hyprland() { pkill -P "$hypr_pid" sleep 2>/dev/null; wait "$hypr_pid" 2>/dev/null; rm -f "$SANDBOX/bin/pgrep"; }
+
+fake_hyprland "$SANDBOX/shadow:/usr/bin" "$SANDBOX/shims:$SANDBOX/shadow:/usr/bin"
+out=$(run doctor)
+stop_hyprland
+check "doctor reads Hyprland's PATH from what it launches" "Hyprland runs omarchy-launch-app through the shim" "$out"
+refute "doctor ignores the PATH Hyprland started with" "Hyprland resolves omarchy-launch-app" "$out"
+
+fake_hyprland "$SANDBOX/shims:/usr/bin" "$SANDBOX/shadow:$SANDBOX/shims:/usr/bin"
+out=$(run doctor)
+stop_hyprland
+check "doctor warns when Hyprland's children skip the shim" "Hyprland resolves omarchy-launch-app to $SANDBOX/shadow/omarchy-launch-app" "$out"
 
 echo "$passes passed, $failures failed"
 ((failures == 0))

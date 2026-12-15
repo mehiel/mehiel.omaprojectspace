@@ -1,6 +1,23 @@
 -- Projectspaces (mehiel.omaprojectspace). Linked as ~/.config/hypr/omaprojectspace.lua
 -- and required from hyprland.lua by `omaprojectspace install`.
 
+-- Omarchy's envs.lua puts $OMARCHY_PATH/bin first on the PATH everything here
+-- launches with. That folder holds omarchy-launch-app, so Super+Return and the
+-- shell would bypass the shim in ~/.local/bin. Put ~/.local/bin back in front.
+-- A login shell (the shell launches apps through `bash -lc`) then moves
+-- ~/.local/bin to just before /usr/bin and keeps any other folder ahead of it,
+-- so the packaged /usr/share/omarchy/bin, whose commands are all in /usr/bin
+-- too, is dropped. A dev-linked Omarchy checkout's bin stays, behind the shims.
+do
+  local mine = (os.getenv("HOME") or "") .. "/.local/bin"
+  local entries = { mine }
+  for entry in (os.getenv("PATH") or "/usr/local/bin:/usr/bin"):gmatch("[^:]+") do
+    local bare = entry:gsub("/+$", "")
+    if bare ~= mine and bare ~= "/usr/share/omarchy/bin" then table.insert(entries, entry) end
+  end
+  hl.env("PATH", table.concat(entries, ":"))
+end
+
 -- The workspace panel: names, attachments, and what each projectspace sets.
 o.bind("SUPER + ALT + P", "Projectspaces", "omarchy-shell mehiel.omaprojectspace toggle")
 
