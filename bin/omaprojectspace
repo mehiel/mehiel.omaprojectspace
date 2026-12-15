@@ -17,8 +17,27 @@ CONFIG_DIR=${OMAPROJECTSPACE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omapr
 ATTACHMENTS=$CONFIG_DIR/attachments.json
 ROOTS=${OMAPROJECTSPACE_ROOTS:-$HOME/Projects}
 REAL_UWSM_APP=${OMAPROJECTSPACE_REAL_UWSM_APP:-/usr/bin/uwsm-app}
+REAL_LAUNCH_APP=${OMAPROJECTSPACE_REAL_LAUNCH_APP:-/usr/bin/omarchy-launch-app}
+# The launchers a shim stands in for, each as ~/.local/bin/<name> → shim/<name>.
+SHIMMED="uwsm-app omarchy-launch-app"
 MISE=${OMAPROJECTSPACE_MISE:-mise}
 STATE_DIR=${OMAPROJECTSPACE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omaprojectspace}
+
+# jq runs a dozen times on every launch. Through a mise shim (the session PATH
+# puts mise's shims before /usr/bin) each call costs ~40 ms of mise resolving
+# it, against ~3 ms for jq itself, so use the first jq that is not a shim.
+JQ=${OMAPROJECTSPACE_JQ:-}
+if [[ -z $JQ ]]; then
+  while IFS= read -r candidate; do
+    case $candidate in
+    */mise/shims/* | */mise/command-wrappers/*) continue ;;
+    esac
+    JQ=$candidate
+    break
+  done < <(type -aP jq)
+fi
+JQ=${JQ:-jq}
+jq() { "$JQ" "$@"; }
 
 # Session plumbing started through uwsm-app at login. Workspace 1 is active
 # then and may well be attached; none of these should carry a team's env.
@@ -58,15 +77,16 @@ Windows
                                   on its own workspace (default: every saved workspace)
 
 Session
-  launch -- <uwsm-app args>       Used by the uwsm-app shim: launch with the active
-                                  workspace's projectspace env
+  launch [--via omarchy-launch-app] -- <launcher args>
+                                  Used by the uwsm-app and omarchy-launch-app shims:
+                                  launch with the active workspace's projectspace env
   browser [url...]                Open the projectspace's $BROWSER, else the default browser
   install | uninstall             Link the plugin, CLI, shim and Hyprland binds into place
   doctor                          Check the installation and every projectspace
 
 Environment
   OMAPROJECTSPACE_ROOTS           Colon-separated folders to scan (default ~/Projects)
-  OMAPROJECTSPACE=off             Make the shim a plain uwsm-app
+  OMAPROJECTSPACE=off             Make the shims plain uwsm-app and omarchy-launch-app
   OMAPROJECTSPACE_WORKSPACE=N     Treat N as the active workspace
   OMAPROJECTSPACE_PASSTHROUGH     Extra commands the shim never touches
 EOF
@@ -437,21 +457,34 @@ notify() {
   command -v notify-send >/dev/null && notify-send -a Projectspaces -u normal "$@" >/dev/null 2>&1 || true
 }
 
-# The uwsm-app shim lands here. Whatever happens, the app launches: any
-# failure to load the projectspace falls back to a plain uwsm-app.
+# The shims land here: uwsm-app's, and omarchy-launch-app's with
+# `--via omarchy-launch-app`. Both take options, an optional --, then the
+# command (`-p PROP=VALUE` is a two-word option in each). Whatever happens,
+# the app launches: any failure to load the projectspace falls back to a plain
+# launch through the real launcher.
 cmd_launch() {
+  local real=$REAL_UWSM_APP
+  if [[ ${1:-} == --via ]]; then
+    case ${2:-} in
+    uwsm-app) ;;
+    omarchy-launch-app) real=$REAL_LAUNCH_APP ;;
+    *) die "launch: --via takes uwsm-app or omarchy-launch-app, not '${2:-}'" ;;
+    esac
+    shift 2
+  fi
   [[ ${1:-} == -- ]] && shift
   local args=("$@")
 
   # Anything below that fails under set -e exits through here, so the app
   # still starts, plainly. A successful exec replaces the process and this
   # never runs.
+  LAUNCH_REAL=$real
   LAUNCH_ARGS=("$@")
-  trap 'trap - EXIT; exec "$REAL_UWSM_APP" "${LAUNCH_ARGS[@]}"' EXIT
+  trap 'trap - EXIT; exec "$LAUNCH_REAL" "${LAUNCH_ARGS[@]}"' EXIT
 
-  [[ ${OMAPROJECTSPACE:-} == off ]] && exec "$REAL_UWSM_APP" "${args[@]}"
+  [[ ${OMAPROJECTSPACE:-} == off ]] && exec "$real" "${args[@]}"
 
-  # Find the command after uwsm-app's own options. No command (stop, ping,
+  # Find the command after the launcher's own options. No command (stop, ping,
   # help) means this is not an app launch.
   local i=0 cmd=""
   while ((i < ${#args[@]})); do
@@ -463,12 +496,12 @@ cmd_launch() {
     *) cmd=${args[i]}; break ;;
     esac
   done
-  [[ -n $cmd && $cmd != stop && $cmd != ping ]] || exec "$REAL_UWSM_APP" "${args[@]}"
+  [[ -n $cmd && $cmd != stop && $cmd != ping ]] || exec "$real" "${args[@]}"
 
   local name=${cmd##*/}
   local skip
   for skip in $PASSTHROUGH; do
-    [[ $name == "$skip" ]] && exec "$REAL_UWSM_APP" "${args[@]}"
+    [[ $name == "$skip" ]] && exec "$real" "${args[@]}"
   done
 
   local ws home
@@ -490,12 +523,12 @@ cmd_launch() {
   # A launch from an unattached workspace never inherits a projectspace the
   # caller happened to carry.
   if [[ -z $home ]]; then
-    exec env -u PROJECTSPACE -u PROJECTSPACE_HOME "$REAL_UWSM_APP" "${args[@]}"
+    exec env -u PROJECTSPACE -u PROJECTSPACE_HOME "$real" "${args[@]}"
   fi
 
   if [[ ! -d $home ]]; then
     notify "Projectspace missing" "Workspace $ws is attached to $(contract_home "$home"), which no longer exists."
-    exec "$REAL_UWSM_APP" "${args[@]}"
+    exec "$real" "${args[@]}"
   fi
 
   local env err
@@ -503,7 +536,7 @@ cmd_launch() {
   if ! env=$(projectspace_env_json "$home" 2>"$err"); then
     notify "Projectspace env not loaded" "$(basename "$home"): $(cat "$err"). Launched without it."
     rm -f "$err"
-    exec "$REAL_UWSM_APP" "${args[@]}"
+    exec "$real" "${args[@]}"
   fi
   rm -f "$err"
   export_env_json "$env"
@@ -511,15 +544,20 @@ cmd_launch() {
 
   # Terminals: omarchy-launch-terminal passes the focused terminal's cwd, or
   # $HOME when there is none. Only that fallback moves to the projectspace.
+  # It goes through xdg-terminal-exec (--dir=) or, on its fast path, straight
+  # to the terminal with the desktop entry's own flag (foot and Alacritty's
+  # --working-directory=, kitty's --directory), so any -flag=$HOME or
+  # -flag $HOME counts.
   for i in "${!args[@]}"; do
-    if [[ ${args[i]} == "--dir=$HOME" || ${args[i]} == "--dir=$HOME/" ]]; then
-      args[i]="--dir=$home"
-    elif [[ ${args[i]} == --dir && ${args[i + 1]:-} == "$HOME" ]]; then
+    if [[ ${args[i]} == -*=* ]]; then
+      local value=${args[i]#*=}
+      [[ $value == "$HOME" || $value == "$HOME/" ]] && args[i]="${args[i]%%=*}=$home"
+    elif [[ ${args[i]} == -* && ( ${args[i + 1]:-} == "$HOME" || ${args[i + 1]:-} == "$HOME/" ) ]]; then
       args[i + 1]=$home
     fi
   done
 
-  exec "$REAL_UWSM_APP" "${args[@]}"
+  exec "$real" "${args[@]}"
 }
 
 # The projectspace's own browser when it sets one, the desktop default
@@ -943,6 +981,7 @@ LINKS=(
   "$HOME/.config/omarchy/plugins/mehiel.omaprojectspace|$REPO"
   "$HOME/.local/bin/omaprojectspace|$REPO/bin/omaprojectspace"
   "$HOME/.local/bin/uwsm-app|$REPO/shim/uwsm-app"
+  "$HOME/.local/bin/omarchy-launch-app|$REPO/shim/omarchy-launch-app"
   "$HOME/.config/hypr/omaprojectspace.lua|$REPO/hypr/omaprojectspace.lua"
 )
 
@@ -1005,6 +1044,12 @@ session_pid() {
   return 0
 }
 
+# Why a launcher resolved past its shim: the folder that comes first on PATH.
+shadowed_by() {
+  [[ -n $1 ]] || { echo " (run: omaprojectspace install)"; return; }
+  echo " (put ~/.local/bin before $(contract_home "$(dirname "$1")") on the session PATH, then relaunch Hyprland)"
+}
+
 cmd_doctor() {
   local bad=0
   local green="" yellow="" reset=""
@@ -1021,25 +1066,44 @@ cmd_doctor() {
   done
 
   echo "Session"
-  local proc pid path resolved
+  local proc pid path resolved launcher
   for proc in Hyprland quickshell; do
     pid=$(session_pid "$proc")
     if [[ -z $pid ]]; then warn "$proc is not running"; continue; fi
     path=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^PATH=//p')
-    resolved=$(PATH=$path command -v uwsm-app || true)
-    if [[ $(readlink -f "$resolved") == "$(readlink -f "$REPO/shim/uwsm-app")" ]]; then ok "$proc launches through the shim"
-    else warn "$proc resolves uwsm-app to $resolved, not the shim"; fi
-    # The shell launches apps through `bash -lc`, which rebuilds PATH from the
-    # login profile; the shim has to win there too.
-    if [[ $proc == quickshell ]]; then
-      resolved=$(env -i HOME="$HOME" USER="${USER:-}" PATH="$path" bash -lc 'command -v uwsm-app' 2>/dev/null || true)
-      if [[ $(readlink -f "$resolved") == "$(readlink -f "$REPO/shim/uwsm-app")" ]]; then ok "quickshell's login-shell launches go through the shim"
-      else warn "a login shell resolves uwsm-app to $resolved; put ~/.local/bin before /usr/bin in your profile"; fi
-    fi
+    for launcher in $SHIMMED; do
+      resolved=$(PATH=$path command -v "$launcher" || true)
+      if [[ $(readlink -f "$resolved") == "$(readlink -f "$REPO/shim/$launcher")" ]]; then ok "$proc runs $launcher through the shim"
+      else warn "$proc resolves $launcher to ${resolved:-nothing}, not the shim$(shadowed_by "$resolved")"; fi
+      # The shell launches apps through `bash -lc`, which rebuilds PATH from
+      # the login profile; the shim has to win there too.
+      if [[ $proc == quickshell ]]; then
+        resolved=$(env -i HOME="$HOME" USER="${USER:-}" PATH="$path" bash -lc "command -v $launcher" 2>/dev/null || true)
+        if [[ $(readlink -f "$resolved") == "$(readlink -f "$REPO/shim/$launcher")" ]]; then ok "quickshell's login-shell runs $launcher through the shim"
+        else warn "a login shell resolves $launcher to ${resolved:-nothing}, not the shim$(shadowed_by "$resolved")"; fi
+      fi
+    done
     if tr '\0' '\n' <"/proc/$pid/environ" | grep -q '^PROJECTSPACE='; then
       warn "$proc carries a PROJECTSPACE env (restarted from a projectspace terminal?); restart it from a plain one"
     fi
   done
+
+  # The shims only see launches that go through a command they stand in for.
+  # Omarchy has changed launcher before (uwsm-app, then omarchy-launch-app):
+  # when its terminal launcher calls neither, no launch picks up a projectspace.
+  echo "Launchers"
+  local terminal script found=""
+  terminal=$(command -v omarchy-launch-terminal || true)
+  if [[ -z $terminal ]]; then
+    warn "omarchy-launch-terminal is not on PATH; cannot tell how Omarchy launches apps"
+  else
+    script=$(readlink -f "$terminal")
+    for launcher in $SHIMMED; do
+      grep -Eq "(^|[^[:alnum:]_.-])$launcher([^[:alnum:]_.-]|\$)" "$script" && found+="${found:+, }$launcher"
+    done
+    if [[ -n $found ]]; then ok "Omarchy's terminal launches through $found"
+    else warn "$(contract_home "$script") calls none of $SHIMMED: Omarchy launches through something the shims do not cover, so nothing gets a projectspace"; fi
+  fi
 
   echo "Windows"
   local saved

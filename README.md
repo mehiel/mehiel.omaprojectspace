@@ -53,25 +53,29 @@ folder, in `~/.config/omaprojectspace/attachments.json`.
 
 ## How launches get the env
 
-Omarchy launches everything through `uwsm-app`:
+Omarchy launches everything through `omarchy-launch-app` (a systemd scope per
+app; older releases used `uwsm-app`):
 - the app launcher
 - `o.launch` keybinds
 - `omarchy-launch-terminal`, `-tui`, `-webapp`, `-editor`
 
-`omaprojectspace install` links a shim as `~/.local/bin/uwsm-app`, which comes
-ahead of `/usr/bin` on the session PATH. For each launch, the shim:
+`omaprojectspace install` links a shim for each, as
+`~/.local/bin/omarchy-launch-app` and `~/.local/bin/uwsm-app`, which come ahead
+of `/usr/bin` on the session PATH. For each launch, the shim:
 
 1. reads the active workspace from Hyprland;
 2. stops there if the workspace has no attachment, and runs the real
-   `uwsm-app` with the launch untouched;
+   launcher with the launch untouched;
 3. otherwise runs `mise env` in the projectspace folder and exports the result,
    plus `PROJECTSPACE` and `PROJECTSPACE_HOME`;
 4. changes into the folder. A terminal that would have opened in `$HOME` opens
    there instead. A terminal opened from another terminal keeps that
    terminal's directory.
-5. hands off to `/usr/bin/uwsm-app`.
+5. hands off to the real launcher in `/usr/bin`.
 
-The shim adds about 20–35 ms per launch.
+The shim adds about 20–35 ms per launch. If Omarchy moves to yet another
+launcher, launches stop picking up projectspaces; `omaprojectspace doctor`
+says so under "Launchers".
 
 ### The Quake console
 
@@ -118,8 +122,8 @@ omarchy bar put mehiel.omaprojectspace      # then remove omarchy.workspaces if 
 omaprojectspace doctor
 ```
 
-`install` links three things and reloads Hyprland:
-- the CLI and the `uwsm-app` shim, into `~/.local/bin`
+`install` links these and reloads Hyprland:
+- the CLI and the `omarchy-launch-app` and `uwsm-app` shims, into `~/.local/bin`
 - `hypr/omaprojectspace.lua` (Super+Alt+P and the browser binds), required from
   `hyprland.lua`
 
@@ -250,7 +254,7 @@ omaprojectspace save [--ws N]                 save the workspace's windows as it
 omaprojectspace forget [--ws N]               drop its saved windows
 omaprojectspace windows [--json]              saved windows and which are missing; --json adds what is open now
 omaprojectspace restore [--ws N] [--dry-run]  reopen the missing ones, each on its workspace
-omaprojectspace doctor                        check links, session PATH, every projectspace
+omaprojectspace doctor                        check links, session PATH, Omarchy's launcher, every projectspace
 ```
 
 Set `OMAPROJECTSPACE_ROOTS` (colon-separated) to scan folders other than

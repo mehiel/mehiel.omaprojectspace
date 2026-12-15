@@ -103,6 +103,13 @@ echo "cwd=$PWD"
 echo "argv=$*"
 env | grep -E '^(PROJECTSPACE|PROJECTSPACE_HOME|BROWSER|TEAM|OMAPROJECTSPACE_WORKSPACE)=' | sort
 EOF
+cat >"$SANDBOX/bin/omarchy-launch-app" <<'EOF'
+#!/bin/bash
+echo "launcher=omarchy-launch-app"
+echo "cwd=$PWD"
+echo "argv=$*"
+env | grep -E '^(PROJECTSPACE|PROJECTSPACE_HOME|BROWSER|TEAM|OMAPROJECTSPACE_WORKSPACE)=' | sort
+EOF
 printf '#!/bin/sh\necho "$*" >>"$HOME/shell.log"\nexit 0\n' >"$SANDBOX/bin/omarchy-shell"
 printf '#!/bin/sh\necho "stock browser $*"\n' >"$SANDBOX/bin/omarchy-launch-browser"
 printf '#!/bin/sh\necho "notify $*" >>"$HOME/notifications"\n' >"$SANDBOX/bin/notify-send"
@@ -113,6 +120,7 @@ echo '{"GLOBAL":"1","TEAM":"globex","PROJECTSPACE":"Globex Corp"}' >"$HOME/Proje
 
 export PATH=$SANDBOX/bin:/usr/bin:/bin
 export OMAPROJECTSPACE_REAL_UWSM_APP=$SANDBOX/bin/uwsm-app
+export OMAPROJECTSPACE_REAL_LAUNCH_APP=$SANDBOX/bin/omarchy-launch-app
 unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME OMAPROJECTSPACE_STATE_DIR OMAPROJECTSPACE_CONFIG_DIR PROJECTSPACE PROJECTSPACE_HOME OMAPROJECTSPACE OMAPROJECTSPACE_WORKSPACE TEAM BROWSER
 
 run() { "$CLI" "$@" 2>&1; }
@@ -174,6 +182,14 @@ out=$(FAKE_ACTIVE_WS=3 run launch -- -- xdg-terminal-exec --dir="$HOME")
 check "terminal fallback dir moves to the home" "argv=-- xdg-terminal-exec --dir=$HOME/Projects/acme" "$out"
 out=$(FAKE_ACTIVE_WS=3 run launch -- -- xdg-terminal-exec --dir=/tmp)
 check "terminal from another terminal keeps its dir" "argv=-- xdg-terminal-exec --dir=/tmp" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch -- -- foot --working-directory="$HOME")
+check "fast-path terminal fallback dir moves to the home" "argv=-- foot --working-directory=$HOME/Projects/acme" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch -- -- foot --working-directory=/tmp)
+check "fast-path terminal from another terminal keeps its dir" "argv=-- foot --working-directory=/tmp" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch -- -- kitty --directory "$HOME")
+check "split-flag terminal fallback dir moves to the home" "argv=-- kitty --directory $HOME/Projects/acme" "$out"
+out=$(FAKE_ACTIVE_WS=5 run launch -- -- foot --working-directory="$HOME")
+check "unattached workspace keeps the home dir" "argv=-- foot --working-directory=$HOME" "$out"
 
 out=$(OMAPROJECTSPACE_WORKSPACE=3 FAKE_ACTIVE_WS=5 run launch -- -- foo)
 check "a forced workspace picks the projectspace" "TEAM=acme" "$out"
@@ -197,6 +213,29 @@ out=$(FAKE_ACTIVE_WS=3 run launch -- stop)
 check "non-launch uwsm-app calls pass through" "argv=stop" "$out"
 out=$(OMAPROJECTSPACE_WORKSPACE=3 FAKE_ACTIVE_WS=5 run launch -- -- foo)
 check "OMAPROJECTSPACE_WORKSPACE overrides the active workspace" "TEAM=acme" "$out"
+refute "uwsm-app launches stay on uwsm-app" "launcher=omarchy-launch-app" "$out"
+
+# omarchy-launch-app: how Omarchy launches since it left uwsm-app. Same
+# shape (-p PROP=VALUE options, --, the command), its own real launcher.
+out=$(FAKE_ACTIVE_WS=3 run launch --via omarchy-launch-app -- -p OOMPolicy=continue -- foot --working-directory="$HOME")
+check "via omarchy-launch-app: the real one runs" "launcher=omarchy-launch-app" "$out"
+check "via omarchy-launch-app: terminal fallback dir moves to the home" "argv=-p OOMPolicy=continue -- foot --working-directory=$HOME/Projects/acme" "$out"
+check "via omarchy-launch-app: env" "TEAM=acme" "$out"
+check "via omarchy-launch-app: cwd" "cwd=$HOME/Projects/acme" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch --via omarchy-launch-app -- -p OOMPolicy=continue -- xdg-terminal-exec --dir="$HOME")
+check "via omarchy-launch-app: xdg-terminal-exec fallback dir moves" "argv=-p OOMPolicy=continue -- xdg-terminal-exec --dir=$HOME/Projects/acme" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch --via omarchy-launch-app -- -- gtk-launch -- app.desktop)
+check "via omarchy-launch-app: apps get the env" "TEAM=acme" "$out"
+check "via omarchy-launch-app: argv kept" "argv=-- gtk-launch -- app.desktop" "$out"
+out=$(FAKE_ACTIVE_WS=5 run launch --via omarchy-launch-app -- -- foot --working-directory="$HOME")
+check "via omarchy-launch-app: unattached keeps the home dir" "argv=-- foot --working-directory=$HOME" "$out"
+check "via omarchy-launch-app: unattached still the real one" "launcher=omarchy-launch-app" "$out"
+out=$(FAKE_ACTIVE_WS=3 run launch --via omarchy-launch-app -- -- hyprsunset)
+check "via omarchy-launch-app: passthrough uses the real one" "launcher=omarchy-launch-app" "$out"
+refute "via omarchy-launch-app: passthrough gets no env" "TEAM=acme" "$out"
+out=$(FAKE_ACTIVE_WS=3 OMAPROJECTSPACE=off run launch --via omarchy-launch-app -- -- foo)
+check "via omarchy-launch-app: off still launches through it" "launcher=omarchy-launch-app" "$out"
+check "launch --via rejects other launchers" "--via takes uwsm-app or omarchy-launch-app" "$(run launch --via nope -- -- foo)"
 
 # The Quake console: follows the workspace until the "qconsole" key says otherwise.
 att=$HOME/.config/omaprojectspace/attachments.json
@@ -404,6 +443,35 @@ chmod +x "$SANDBOX/shimtest/bin/omaprojectspace"
 check "the shim hands off to its repo's CLI" "cli launch -- -- foo" "$("$SANDBOX/shimtest/shim/uwsm-app" -- foo 2>&1)"
 rm "$SANDBOX/shimtest/bin/omaprojectspace"
 check "the shim without a CLI is plain uwsm-app" "argv=-- foo" "$("$SANDBOX/shimtest/shim/uwsm-app" -- foo 2>&1)"
+
+cp "$REPO/shim/omarchy-launch-app" "$SANDBOX/shimtest/shim/"
+printf '#!/bin/bash\necho "cli $*"\n' >"$SANDBOX/shimtest/bin/omaprojectspace"
+chmod +x "$SANDBOX/shimtest/bin/omaprojectspace"
+check "the omarchy-launch-app shim hands off with --via" "cli launch --via omarchy-launch-app -- -p OOMPolicy=continue -- foo" \
+  "$("$SANDBOX/shimtest/shim/omarchy-launch-app" -p OOMPolicy=continue -- foo 2>&1)"
+check "the omarchy-launch-app shim off is the real one" "launcher=omarchy-launch-app" \
+  "$(OMAPROJECTSPACE=off "$SANDBOX/shimtest/shim/omarchy-launch-app" -- foo 2>&1)"
+rm "$SANDBOX/shimtest/bin/omaprojectspace"
+out=$("$SANDBOX/shimtest/shim/omarchy-launch-app" -- foo 2>&1)
+check "the omarchy-launch-app shim without a CLI is the real one" "launcher=omarchy-launch-app" "$out"
+check "and keeps its argv" "argv=-- foo" "$out"
+
+# ---------------------------------------------------------------- doctor
+# Its Launchers section reads which launcher Omarchy's terminal launcher calls.
+
+printf '#!/bin/bash\nexec setsid omarchy-launch-app -p OOMPolicy=continue -- foot\n' >"$SANDBOX/bin/omarchy-launch-terminal"
+chmod +x "$SANDBOX/bin/omarchy-launch-terminal"
+out=$(run doctor)
+check "doctor sees the launcher Omarchy uses" "Omarchy's terminal launches through omarchy-launch-app" "$out"
+# shellcheck disable=SC2088  # the literal ~ doctor prints
+check "doctor checks the new link" '~/.local/bin/omarchy-launch-app is not linked' "$out"
+printf '#!/bin/bash\nexec some-new-launcher -- foot\n' >"$SANDBOX/bin/omarchy-launch-terminal"
+check "doctor warns when Omarchy launches past every shim" "calls none of uwsm-app omarchy-launch-app" "$(run doctor)"
+printf '#!/bin/bash\n# was: omarchy-launch-app-legacy\nexec uwsm-app -- foot\n' >"$SANDBOX/bin/omarchy-launch-terminal"
+out=$(run doctor)
+check "doctor still knows uwsm-app" "Omarchy's terminal launches through uwsm-app" "$out"
+refute "doctor matches whole names only" "through uwsm-app, omarchy-launch-app" "$out"
+rm "$SANDBOX/bin/omarchy-launch-terminal"
 
 echo "$passes passed, $failures failed"
 ((failures == 0))
